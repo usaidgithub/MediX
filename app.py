@@ -18,13 +18,24 @@ CORS(app)
 load_dotenv()
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+def translate_to_english(text, llm):
+    translation_prompt = f"Translate the following text into English,Do not explain, just return translation and if it is already in english return the same text:\n\n{text}"
+    result = llm.invoke(translation_prompt)
+    return result.content
 
 # Prompt template
 prompt_template = (
-    "Context: {context}\n\n"
-    "Input: {input}\n\n"
-    "Provide a response using the given context. Ensure clarity, correctness, "
-    "and maintain the user's tone and be conversational. Strictly use context information."
+    "You are a helpful and empathetic medical assistant.\n\n"
+    "Here is some reference information from our knowledge base:\n"
+    "{context}\n\n"
+    "User's question: {original_input}\n\n"
+    "Chat history: {chat_history}\n\n"
+    "If the context contains relevant medical info, use it naturally in your reply.\n"
+    "If the context does not help, respond politely that the information is not available in the knowledge base.\n"
+    "Use the chat history to maintain continuity and remember what has already been discussed and based on that give the user reply according to the context .\n"
+    "You may also ask the user gentle follow-up questions if you need more details about their situation in order to give a better and safer response.\n"
+    "Always reply in the same language as the user's original question ({original_input}).\n"
+    "Always sound natural, supportive, and strictly used context and don't make it sound like you have use the context for generating response,reply naturally."
 )
 prompt = ChatPromptTemplate.from_template(prompt_template)
 
@@ -39,7 +50,7 @@ def get_rag_chain():
         embedding=embeddings
     )
     retriever = docsearch.as_retriever(
-        search_type="similarity", search_kwargs={"k": 5}
+        search_type="similarity", search_kwargs={"k": 10}
     )
 
     llm = ChatGoogleGenerativeAI(
@@ -48,7 +59,6 @@ def get_rag_chain():
         max_output_tokens=500,
         google_api_key=GOOGLE_API_KEY,
     )
-
     question_answer_chain = create_stuff_documents_chain(llm, prompt)
     rag_chain = create_retrieval_chain(retriever, question_answer_chain)
     return rag_chain
@@ -67,9 +77,22 @@ def chat():
             return jsonify({"error": "Invalid request"}), 400
 
         user_message = data["msg"]
+        chat_history = data.get("chat_history", [])  # default empty list if not provided
         rag_chain = get_rag_chain()  # Lazy load only once
-
-        response = rag_chain.invoke({"input": user_message})
+        # Translate user_message → English for retrieval
+        llm = ChatGoogleGenerativeAI(
+            model="gemini-1.5-flash",
+            temperature=0.2,
+            max_output_tokens=200,
+            google_api_key=GOOGLE_API_KEY,
+        )
+        translated_query = translate_to_english(user_message, llm)
+        print("Translated query:", translated_query)
+        response = rag_chain.invoke({
+            "input": translated_query,
+            "original_input": user_message,
+            "chat_history": chat_history
+        })
         return jsonify({"answer": response["answer"]})
 
     except Exception as e:
