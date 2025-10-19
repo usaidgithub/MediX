@@ -2,7 +2,7 @@ from flask import Flask, render_template, request, jsonify
 from flask_cors import CORS
 from src.helper import download_hugging_face_embeddings
 from langchain_pinecone import PineconeVectorStore
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from langchain.chains import create_retrieval_chain
 from langchain.chains.combine_documents import create_stuff_documents_chain
 from langchain_core.prompts import ChatPromptTemplate
@@ -17,11 +17,25 @@ CORS(app)
 # Load env variables
 load_dotenv()
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
+def get_openrouter_llm(temperature=0.4, max_tokens=500):
+    """Return an LLM instance configured for OpenRouter + DeepSeek"""
+    return ChatOpenAI(
+        model="openai/gpt-oss-20b:free",
+        openai_api_key=OPENROUTER_API_KEY,
+        openai_api_base="https://openrouter.ai/api/v1",
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+
+
+# Translation helper using LLM
 def translate_to_english(text, llm):
-    translation_prompt = f"Translate the following text into English,Do not explain, just return translation and if it is already in english return the same text:\n\n{text}"
+    translation_prompt = f"Translate the following text into English. Do not explain, just return translation, and if it is already in English, return the same text:\n\n{text}"
     result = llm.invoke(translation_prompt)
     return result.content
+
 
 # Prompt template
 prompt_template = (
@@ -49,16 +63,9 @@ def get_rag_chain():
         index_name="medicalbot",
         embedding=embeddings
     )
-    retriever = docsearch.as_retriever(
-        search_type="similarity", search_kwargs={"k": 10}
-    )
+    retriever = docsearch.as_retriever(search_type="similarity", search_kwargs={"k": 10})
 
-    llm = ChatGoogleGenerativeAI(
-        model="gemini-1.5-flash",
-        temperature=0.4,
-        max_output_tokens=500,
-        google_api_key=GOOGLE_API_KEY,
-    )
+    llm = get_openrouter_llm()
     question_answer_chain = create_stuff_documents_chain(llm, prompt)
     rag_chain = create_retrieval_chain(retriever, question_answer_chain)
     return rag_chain
@@ -77,23 +84,28 @@ def chat():
             return jsonify({"error": "Invalid request"}), 400
 
         user_message = data["msg"]
-        chat_history = data.get("chat_history", [])  # default empty list if not provided
-        rag_chain = get_rag_chain()  # Lazy load only once
-        # Translate user_message → English for retrieval
-        llm = ChatGoogleGenerativeAI(
-            model="gemini-1.5-flash",
-            temperature=0.2,
-            max_output_tokens=200,
-            google_api_key=GOOGLE_API_KEY,
-        )
+        chat_history = data.get("chat_history", [])
+
+        rag_chain = get_rag_chain()
+
+        # Translation for retrieval
+        llm = get_openrouter_llm(temperature=0.2, max_tokens=200)
         translated_query = translate_to_english(user_message, llm)
+
         print("Translated query:", translated_query)
+        print("Chat History:", chat_history)
+
         response = rag_chain.invoke({
             "input": translated_query,
             "original_input": user_message,
             "chat_history": chat_history
         })
-        return jsonify({"answer": response["answer"]})
+
+        print("RAG Response:", response)
+        final_answer = response.get("answer", "No answer generated")
+        print("Final Answer:", final_answer)
+
+        return jsonify({"answer": final_answer})
 
     except Exception as e:
         print(f"Error: {e}")
